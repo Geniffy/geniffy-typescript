@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0
+
+- `searchFull(q)`: search, with the lessons (rules and how-tos), episodes (what happened) and open promises that bear
+  on the query beside the memories, matched by meaning and by the words themselves, so "port 6543" finds the how-to
+  that holds it. `search()` is unchanged. Needs the API of October 2026.
+- Each `Lesson` and `Intention` names the sources it was learned from last, five at most and the oldest of them first,
+  and `sources_total` says how many in all. `Usage.plan` may also be `"startup"` or `"scale"`, a company's plan. Needs
+  the API of October 2026.
+- Each `Intention` also says when it was due before a later conversation moved it (`moved_from`, oldest first). Needs
+  the API of October 2026.
+- `export()` also holds the stories, lessons and promises, each with every source, and where things stand
+  (`episodes`, `lessons`, `intentions` and `now`). Needs the API of October 2026.
+- `session(id).save()` no longer loses turns when a message repeats the last one it sent: an agent that says "Okay."
+  again had the turns before it skipped.
+- An empty `GENIFFY_BASE_URL` or `baseURL`, or one of spaces only, counts as not set, and one with spaces around it is
+  trimmed, as in the Python SDK. Docker compose passes a variable the host never set as "", and every call used to
+  fail with `Invalid URL`.
+
 ## 0.4.0
 
 - Briefings. `briefing({ project, cue })` is what a session opens with, written out for your prompt: where the

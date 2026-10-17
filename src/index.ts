@@ -11,8 +11,12 @@
  * 408, 429 and 5xx; adding is retried only on 429, so a retry never saves a note twice.
  */
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 export const DEFAULT_BASE_URL = "https://api.geniffy.com";
+/** Each region's address, by name. An account's memory is stored in the region it was made in, and its key works only
+ *  there, so a client calls that region; "in" is the default. */
+export const REGIONS = { in: DEFAULT_BASE_URL, eu: "https://eu.api.geniffy.com" } as const;
+export type Region = keyof typeof REGIONS;
 
 export type Kind = "all" | "people" | "plan" | "pref" | "detail";
 
@@ -54,7 +58,7 @@ export interface MemoryDetail {
 /** This month's use, for the whole account, against the plan (usage()). Saving, briefings and search are free and
  *  never counted. */
 export interface Usage {
-  /** free, pro or max: the same plans for everyone, the API in every one */
+  /** free, pro or max: the same plans for everyone, the API in every one; startup or scale: a company's plan */
   plan: string;
   /** on the 14 days of Pro every account gets once */
   trial: boolean;
@@ -129,8 +133,11 @@ export interface Answer {
 export interface ClientOptions {
   /** Defaults to GENIFFY_API_KEY. */
   apiKey?: string;
-  /** Defaults to GENIFFY_BASE_URL, then https://api.geniffy.com */
+  /** Defaults to GENIFFY_BASE_URL, then the address of `region`. */
   baseURL?: string;
+  /** The region your account was made in; leave it out. Defaults to GENIFFY_REGION. A baseURL wins over it, but one
+   *  that is another region's address is refused. */
+  region?: Region;
   /** Milliseconds per attempt. Default 60000. */
   timeout?: number;
   /** Default 2. */
@@ -231,6 +238,34 @@ function env(name: string): string | undefined {
   return g.process?.env?.[name];
 }
 
+// An option, else its environment variable. A blank one counts as not set: docker compose passes a variable the
+// host never set as "", which means the default, not a region or an address named "".
+function setting(given: string | undefined, name: string): string | undefined {
+  return given?.trim() || env(name)?.trim() || undefined;
+}
+
+// Where calls go: baseURL, else GENIFFY_BASE_URL, else the region's address (region, else GENIFFY_REGION, else "in").
+// A region is checked wherever it is named, a base URL or not. A base URL that is another region's address is refused
+// rather than called: a GENIFFY_BASE_URL left over in an environment would otherwise send one region's data to the
+// other, under a key that works only in its own. Any other address (a local server, a test double) wins as before.
+function baseAddress(baseURL?: string, region?: string): string {
+  const said = region?.trim() ? "region" : "GENIFFY_REGION";
+  const where = setting(region, "GENIFFY_REGION")?.toLowerCase();
+  if (where && !Object.prototype.hasOwnProperty.call(REGIONS, where)) {
+    throw new TypeError(`${said} is one of: ${Object.keys(REGIONS).join(", ")} (the region your account was made in).`);
+  }
+  const given = baseURL?.trim() ? "baseURL" : "GENIFFY_BASE_URL";
+  const named = setting(baseURL, "GENIFFY_BASE_URL");
+  if (!named) return REGIONS[(where ?? "in") as Region];
+  const url = named.replace(/\/+$/, "");
+  const other = Object.keys(REGIONS).find((name) => REGIONS[name as Region] === url.toLowerCase());
+  if (where && other && other !== where) {
+    throw new TypeError(`${said} is '${where}', but ${given} is the address of region '${other}' (${url}). Keep one ` +
+      "of the two: the region your account was made in.");
+  }
+  return url;
+}
+
 function delay(attempt: number, response?: Response): number {
   const after = Number(response?.headers.get("retry-after"));
   if (response && Number.isFinite(after) && after >= 0 && after <= 60) return after * 1000;
@@ -266,7 +301,7 @@ export class Geniffy {
     }
     this.#opts = opts;
     this.#key = key;
-    this.#base = (opts.baseURL ?? env("GENIFFY_BASE_URL") ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.#base = baseAddress(opts.baseURL, opts.region);
     this.#fetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this.timeout = opts.timeout ?? 60_000;
     this.maxRetries = Math.max(0, opts.maxRetries ?? 2);
@@ -365,6 +400,17 @@ export class Geniffy {
       json: { q, limit: opts.limit ?? 10, kind: opts.kind, labels: opts.labels },
     });
     return out.memories;
+  }
+
+  /** The same search, with everything else the memory learned that bears on `q`: the memories, then the lessons
+   *  (rules and how-tos), episodes (what happened) and intentions (open promises) that match it, by meaning and by
+   *  the words themselves, each naming its source. With labels, or a kind other than all, only memories come back. */
+  async searchFull(q: string, opts: { limit?: number; kind?: Kind; labels?: LabelFilter } = {}): Promise<SearchFull> {
+    const out = await this.request<Partial<SearchFull>>("POST", "/v1/search", {
+      json: { q, limit: opts.limit ?? 10, kind: opts.kind, labels: opts.labels },
+    });
+    return { memories: out.memories ?? [], lessons: out.lessons ?? [], episodes: out.episodes ?? [],
+             intentions: out.intentions ?? [] };
   }
 
   /**
@@ -468,7 +514,8 @@ User: ${question}`;
   }
 
   /** Everything held, as the user's own copy: every memory, current or not, with its status and the sentence it
-   *  came from, every source, and every file by its path (files.get(path) reads each one's text). On
+   *  came from, every source, every file by its path (files.get(path) reads each one's text), and the stories,
+   *  lessons and promises read from them, each with every source it names, and where things stand. On
    *  client.space(id), for a user who asks what you hold about them. */
   export(): Promise<Export> {
     return this.request<Export>("GET", "/v1/export");
@@ -480,9 +527,8 @@ User: ${question}`;
   }
 
   /**
-   * This month's use for the whole account: what it comes to in dollars ($4 per million tokens learned, $6 per
-   * 1,000 answers), what the plan includes, the most the month can come to, and when it resets. Search and recall
-   * are free and not counted.
+   * This month's use for the whole account, against the plan: tokens learned and waiting, answers, what the plan
+   * includes, extra learning, and when it resets. Saving, briefings and search are free and never counted.
    */
   usage(): Promise<Usage> {
     return this.request<Usage>("GET", "/v1/usage");
@@ -555,6 +601,17 @@ export interface Export {
   /** every file kept, by path and without its text, which files.get(path) returns exactly as written (left out by
    *  an API from before files) */
   files?: FileEntry[];
+  /** every story of what happened, oldest first, each with its status: closed, or open when it was still going as
+   *  its source ended (left out by an older API) */
+  episodes?: Array<Episode & { status: string | null }>;
+  /** every rule, how-to and lesson, oldest first, in use or not (its status: current, merged or struck), each with
+   *  every source it was learned from, oldest first (left out by an older API) */
+  lessons?: Array<Omit<Lesson, "sources"> & { sources: SourceRef[]; status: string | null }>;
+  /** every promise and plan, oldest first: open, done or dropped, each with every source it came from, oldest first
+   *  (left out by an older API) */
+  intentions?: Array<Omit<Intention, "sources"> & { sources: SourceRef[] }>;
+  /** where things stand, per project (left out by an older API) */
+  now?: State[];
 }
 
 /** Where one project stands. */
@@ -598,7 +655,10 @@ export interface Lesson {
   why: string | null;
   /** how many times it was learned again */
   strength: number;
+  /** the sources it was learned from last, five at most, the oldest of them first */
   sources: SourceRef[];
+  /** how many sources it was learned from in all (left out by an older API) */
+  sources_total?: number;
 }
 
 /** A promise or plan, with its trigger. */
@@ -613,7 +673,21 @@ export interface Intention {
   /** its trigger in words: "when testing ends" */
   when: string | null;
   status: "open" | "done" | "dropped" | null;
+  /** the sources it came from last, five at most, the oldest of them first */
   sources: SourceRef[];
+  /** how many sources it came from in all (left out by an older API) */
+  sources_total?: number;
+  /** when it was due before a later conversation moved it, oldest first, named as at and when are; empty when it
+   *  was never moved (left out by an older API) */
+  moved_from?: Array<{ at: string | null; when: string | null }>;
+}
+
+/** What searchFull() found: the memories, then the lessons, episodes and open promises that bear on the query. */
+export interface SearchFull {
+  memories: Memory[];
+  lessons: Lesson[];
+  episodes: Episode[];
+  intentions: Intention[];
 }
 
 /** How well the memory answers about its own work, from the questions it asks itself each night. */
@@ -1065,6 +1139,19 @@ function stable(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+// Where the messages not sent yet begin: after the last one already sent. A conversation that only grew still has it
+// where it was sent from (at, the count of messages up to it), so a message said again later ("Okay.") is never taken
+// for it and the turns before it lost. When it has moved (the conversation was rewritten or compacted), after its
+// latest copy; when it is no longer there, at the start: saving a turn twice is better than losing what changed.
+function unsentFrom(messages: ChatMessage[], last: string | null, at: number): number {
+  if (last === null) return 0;
+  if (at > 0 && at <= messages.length && stable(messages[at - 1]) === last) return at;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (stable(messages[i]) === last) return i + 1;
+  }
+  return 0;
+}
+
 /**
  * An agent's or a chat's session, saved as it goes into one memory for the whole session. Hand save() the whole
  * conversation after each turn: only the messages after the last one it sent go to Geniffy, at most 500 a call, so a
@@ -1073,6 +1160,7 @@ function stable(value: unknown): string {
  */
 export class Session {
   #last: string | null = null;
+  #at = 0;   // where the last message sent was: how many messages, up to and including it
   readonly id: string;
   readonly title?: string;
   readonly labels?: Labels;
@@ -1086,15 +1174,7 @@ export class Session {
   /** Sends what is new; resolves to the session's source, or null when nothing was new. */
   async save(messages: ChatMessage[]): Promise<Source | null> {
     const all = [...messages];
-    let from = 0;
-    if (this.#last !== null) {
-      for (let i = all.length - 1; i >= 0; i--) {
-        if (stable(all[i]) === this.#last) {
-          from = i + 1;
-          break;
-        }
-      }
-    }
+    const from = unsentFrom(all, this.#last, this.#at);
     const fresh = all.slice(from);
     let source: Source | null = null;
     for (let i = 0; i < fresh.length; i += SESSION_CALL) {
@@ -1104,6 +1184,7 @@ export class Session {
       if (this.labels) input.labels = this.labels;
       source = await this.client.memories.add(input);
       this.#last = stable(part[part.length - 1]);
+      this.#at = from + i + part.length;
     }
     return source;
   }

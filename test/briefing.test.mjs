@@ -3,6 +3,7 @@
 // calls going in as the framework holds it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { Geniffy, NotFoundError } from "../dist/index.js";
 
 const KEY = "gnf_live_" + "k".repeat(43);
@@ -56,6 +57,73 @@ test("the briefing and every part ask for what the API takes", async () => {
   await g.space("customer_1042").now();
   assert.equal(calls.at(-1).space, "customer_1042", "a bound client reads its user's own");
   await assert.rejects(g.setIntention(8), NotFoundError);
+});
+
+// A rule learned again in hundreds of saved sessions would name hundreds of sources: the API names the five it was
+// learned from last, the oldest of them first, and says how many there are in all.
+test("a lesson and a promise name the sources they came from last, and how many in all", async () => {
+  const sources = [6, 7, 8, 9, 10].map((i) => ({ id: String(i).padStart(32, "0"), kind: "note", title: `Session ${i}` }));
+  const reply = (body) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  const fetch = async (url) => new URL(url).pathname === "/v1/lessons"
+    ? reply({ lessons: [{ id: 3, statement: "Never commit without asking", sources, sources_total: 10 }] })
+    : reply({ intentions: [{ id: 7, what: "Send the report", status: "open", sources, sources_total: 10 }] });
+  const g = new Geniffy({ apiKey: KEY, baseURL: "https://api.test", fetch });
+  const [lesson] = await g.lessons();
+  const [promise] = await g.intentions();
+  assert.equal(lesson.sources_total, 10);
+  assert.deepEqual(lesson.sources.map((s) => s.title), ["Session 6", "Session 7", "Session 8", "Session 9", "Session 10"]);
+  assert.equal(promise.sources_total, 10);
+  assert.equal(promise.sources.length, 5);
+  const dts = await readFile(new URL("../dist/index.d.ts", import.meta.url), "utf8");
+  for (const name of ["Lesson", "Intention"]) {
+    const body = dts.match(new RegExp(`export interface ${name} \\{([^}]*)\\}`))[1];
+    assert.match(body, /five at most, the oldest of them first \*\/\s*sources: SourceRef\[\];/, `${name}.sources`);
+    assert.match(body, /in all \(left out by an older API\) \*\/\s*sources_total\?: number;/, `${name}.sources_total`);
+  }
+});
+
+// A promise a later conversation moved ("on Friday", then "on Monday") still says when it was due before.
+test("a moved promise says when it was due before, oldest first", async () => {
+  const moved_from = [{ at: "2026-10-16", when: "on Friday" }];
+  const fetch = async () => new Response(JSON.stringify({ intentions: [{ id: 7, what: "Send the report", status: "open",
+    at: "2026-10-19", when: "on Monday", moved_from }] }), { status: 200, headers: { "content-type": "application/json" } });
+  const [promise] = await new Geniffy({ apiKey: KEY, baseURL: "https://api.test", fetch }).intentions();
+  assert.equal(promise.when, "on Monday");
+  assert.deepEqual(promise.moved_from, moved_from);
+  const dts = await readFile(new URL("../dist/index.d.ts", import.meta.url), "utf8");
+  const body = dts.match(/export interface Intention \{([^}]*)\}/)[1];
+  assert.match(body, /moved it, oldest first[^/]*\*\/\s*moved_from\?: Array<\{\s*at: string \| null;\s*when: string \| null;\s*$/);
+});
+
+// A user's own copy holds what the memory read as well as what it was given: every story, lesson and promise, each
+// with every source it names rather than the five a lesson or promise names elsewhere, and where things stand.
+test("a user's own copy holds the stories, lessons and promises, each with every source, and where things stand", async () => {
+  const sources = [1, 2, 3, 4, 5, 6, 7].map((i) => ({ id: String(i).padStart(32, "0"), kind: "note", title: `Session ${i}` }));
+  const copy = { exported_at: "2026-10-17T00:00:00+00:00", stored_in: "x", memories: [], sources: [], files: [],
+                 episodes: [{ ...EPISODE, status: "open" }],
+                 lessons: [{ id: 3, statement: "Test refunds before release", strength: 7, sources, sources_total: 7,
+                             status: "merged" }],
+                 intentions: [{ id: 7, what: "Send the report", status: "done", sources, sources_total: 7,
+                                moved_from: [{ at: "2026-10-16", when: "on Friday" }] }],
+                 now: [STATE] };
+  const calls = [];
+  const fetch = async (url, init) => {
+    calls.push({ path: new URL(url).pathname, space: new Headers(init.headers).get("x-geniffy-space") });
+    return new Response(JSON.stringify(copy), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const out = await new Geniffy({ apiKey: KEY, baseURL: "https://api.test", fetch }).space("customer_1042").export();
+  assert.deepEqual(out, copy);
+  assert.equal(out.lessons[0].sources.length, 7);
+  assert.equal(out.intentions[0].sources.length, 7);
+  assert.deepEqual(calls, [{ path: "/v1/export", space: "customer_1042" }]);
+  // its lessons and promises declare sources of their own: the "five at most" of Lesson and Intention is not theirs
+  const dts = await readFile(new URL("../dist/index.d.ts", import.meta.url), "utf8");
+  const body = dts.match(/export interface Export \{([\s\S]*?)\r?\n\}/)[1];
+  assert.match(body, /\*\/\s*episodes\?: Array<Episode & \{\s*status: string \| null;\s*\}>;/);
+  assert.match(body, /every source it was learned from[^/]*\*\/\s*lessons\?: Array<Omit<Lesson, "sources"> & \{\s*sources: SourceRef\[\];\s*status: string \| null;\s*\}>;/);
+  assert.match(body, /every source it came from[^/]*\*\/\s*intentions\?: Array<Omit<Intention, "sources"> & \{\s*sources: SourceRef\[\];\s*\}>;/);
+  assert.match(body, /\*\/\s*now\?: State\[\];/);
+  assert.doesNotMatch(body, /five at most/);
 });
 
 test("a whole session goes in as the framework holds it, tool calls and results included", async () => {

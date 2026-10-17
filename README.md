@@ -30,16 +30,21 @@ Ask about something that was never stored and it returns one sentence, `There is
 this yet. Say so rather than guessing.`, never an empty string: a model reads silence as permission to
 invent.
 
-## Three ways to recall
+## Recall: fast reads every turn, a checked answer when it matters
 
 ```ts
-await mem.context("Who signs the renewal?");          // a block for your own prompt; the one most apps want
+await mem.briefing({ cue: userMessage });             // what this moment needs, for your system prompt; read, not
+                                                      // generated: a fraction of a second, fit for every turn
+await mem.search("renewal", { limit: 5 });            // the memories, ranked, fast
+await mem.searchFull("port 6543");                    // the same, with the lessons, stories and open promises
 await mem.ask("Who signs the renewal?");              // { answer, memories }, or answer: null and a message
-await mem.search("renewal", { limit: 5 });            // the raw memories, ranked, to do with as you like
+await mem.context("Who signs the renewal?");          // the memories an answer stands on, as a prompt block
 ```
 
-`context()` and `ask()` judge whether anything bears on the question. `search()` ranks and does not
-judge: it returns its best matches for any question at all.
+`briefing()` and `search()` read: nothing is generated, so they are fast enough for every turn, voice calls included.
+`ask()` and `context()` have a model judge whether anything bears on the question, which takes a couple of seconds
+and never invents: use them when an answer must be checked, not on every turn of a call. `search()` ranks and does
+not judge: it returns its best matches for any question at all.
 
 ## Agents: open with the briefing, save every turn
 

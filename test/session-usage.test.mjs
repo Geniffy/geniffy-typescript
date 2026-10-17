@@ -80,6 +80,37 @@ test("a long session goes five hundred messages a call", async () => {
   assert.equal(calls.at(-1).body.messages.length, 2);
 });
 
+const okay = (words) => [{ role: "user", content: words }, { role: "assistant", content: "Okay." }];
+
+// A voice agent says "Okay." again and again: a later one is new, and so is the turn before it. Until 0.5.0 the later
+// one was taken for the one sent last, and the turn before it was never sent.
+test("a message said again is not taken for the one sent last", async () => {
+  const { g, calls } = make();
+  const run = g.session("call-1");
+  const history = okay("Can you move my payment?");
+  await run.save(history);
+  history.push(...okay("To Monday."));
+  await run.save(history);
+  assert.deepEqual(calls.map((c) => c.body.messages), [okay("Can you move my payment?"), okay("To Monday.")]);
+  assert.equal(await run.save(history), null, "nothing new: nothing sent");
+  const same = Array.from({ length: 3 }, () => ({ role: "assistant", content: "Okay." }));
+  const again = g.session("call-2");
+  await again.save(same);
+  await again.save([...same, { role: "assistant", content: "Okay." }]);
+  assert.deepEqual(calls.slice(2).map((c) => c.body.messages.length), [3, 1]);
+});
+
+test("a message said again is kept across five hundred messages too", async () => {
+  const { g, calls } = make();
+  const run = g.session("call-3");
+  const history = Array.from({ length: 300 }, (_, i) => okay(`Line ${i}`)).flat();   // 600 messages: two calls
+  await run.save(history);
+  history.push(...okay("Line 300"));
+  await run.save(history);
+  assert.deepEqual(calls.map((c) => c.body.messages.length), [500, 100, 2]);
+  assert.deepEqual(calls.at(-1).body.messages, okay("Line 300"));
+});
+
 test("usage says what the month comes to, and a used-up month is its own error, not retried", async () => {
   const { g, calls } = make((path) => path === "/v1/usage" ? [200, MONTH]
     : [402, { error: { code: "allowance_used", message: "This month's free credit is used." } }]);
