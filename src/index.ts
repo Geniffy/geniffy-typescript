@@ -1,5 +1,5 @@
 /**
- * Geniffy for TypeScript and JavaScript: add notes, files and links to a memory, then search it and ask it.
+ * The official TypeScript and JavaScript SDK for Geniffy, the memory infrastructure for AI applications and agents.
  *
  *   import { Geniffy } from "geniffy";
  *   const g = new Geniffy();                       // reads GENIFFY_API_KEY
@@ -11,7 +11,7 @@
  * 408, 429 and 5xx; adding is retried only on 429, so a retry never saves a note twice.
  */
 
-export const VERSION = "0.5.0";
+export const VERSION = "0.5.1";
 export const DEFAULT_BASE_URL = "https://api.geniffy.com";
 /** Each region's address, by name. An account's memory is stored in the region it was made in, and its key works only
  *  there, so a client calls that region; "in" is the default. */
@@ -74,7 +74,7 @@ export interface Usage {
   /** written answers and context blocks */
   answers: number;
   included_answers: number;
-  /** extra learning: past the plan, learned and answered at once, $15 per million tokens, $15 per 1,000 answers */
+  /** extra learning: past the plan, learned and answered at once, per million tokens and per 1,000 answers at the rate on geniffy.com/pricing */
   extra_on: boolean;
   extra_cap_usd: number;
   extra_used_usd: number;

@@ -2,9 +2,10 @@
 
 [![CI](https://github.com/Geniffy/geniffy-typescript/actions/workflows/ci.yml/badge.svg)](https://github.com/Geniffy/geniffy-typescript/actions/workflows/ci.yml) [![npm](https://img.shields.io/npm/v/geniffy)](https://www.npmjs.com/package/geniffy) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Docs](https://img.shields.io/badge/docs-docs.geniffy.com-1A1814)](https://docs.geniffy.com/sdks/typescript)
 
-Give your app a memory. Write what each of your users tells you, and put what is known about them
-in front of your model, with where every line came from. When nothing is known, it says so instead
-of guessing. No dependencies: it uses the platform's `fetch` (Node 18+, Deno, Bun, edge runtimes).
+The official TypeScript and JavaScript SDK for Geniffy, the memory infrastructure for AI applications
+and agents. Write what each of your users tells you, and put what is known about them in front of your
+model, with where every line came from. When nothing is known, it says so instead of guessing. No
+dependencies: it uses the platform's `fetch` (Node 18+, Deno, Bun, edge runtimes).
 
 ```bash
 npm install geniffy
