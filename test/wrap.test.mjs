@@ -3,8 +3,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import Anthropic from "@anthropic-ai/sdk";
-import OpenAI from "openai";
 import { Geniffy } from "../dist/index.js";
+
+// The current openai package needs Node 22, so its tests run there and up. Anthropic's run on every Node the SDK supports.
+const HAS_OPENAI = Number(process.versions.node.split(".")[0]) >= 22;
+const OpenAI = HAS_OPENAI ? (await import("openai")).default : null;
+const gptTest = HAS_OPENAI ? test : test.skip;
 
 const KEY = "gnf_live_" + "k".repeat(43);
 const MODEL = "any-model";
@@ -165,12 +169,16 @@ test("a stream handed on as a web stream is still saved", async () => {
 test("the stream helpers are refused rather than left without memory", () => {
   const n = net();
   assert.throws(() => n.user().wrap(n.claude()).messages.stream({ model: MODEL, max_tokens: 10, messages: HISTORY }), /stream: true/);
+});
+
+gptTest("OpenAI's stream helpers are refused too", () => {
+  const n = net();
   assert.throws(() => n.user().wrap(n.gpt()).chat.completions.stream({ model: MODEL, messages: HISTORY }), /stream: true/);
   assert.throws(() => n.user().wrap(n.gpt()).responses.stream({ model: MODEL, input: "Hi" }), /stream: true/);
 });
 
 // ── OpenAI ──────────────────────────────────────────────────────────────────────────────────────────────────────
-test("OpenAI chat gets the briefing after its system messages", async () => {
+gptTest("OpenAI chat gets the briefing after its system messages", async () => {
   const n = net({ replies: [chatReply()] });
   const gpt = n.user().wrap(n.gpt(), { session: "s" });
   const sent = [{ role: "system", content: "Be kind." }, ...HISTORY];
@@ -185,7 +193,7 @@ test("OpenAI chat gets the briefing after its system messages", async () => {
   assert.deepEqual(n.seen.saved[0].messages, SAVED_TURN);
 });
 
-test("OpenAI chat tool steps", async () => {
+gptTest("OpenAI chat tool steps", async () => {
   const call = { id: "c1", type: "function", function: { name: "lookup", arguments: '{"id": 7}' } };
   const n = net({ replies: [chatReply(null, "tool_calls", [call]), chatReply("It shipped.")] });
   const gpt = n.user().wrap(n.gpt(), { session: "s" });
@@ -202,7 +210,7 @@ test("OpenAI chat tool steps", async () => {
     { role: "assistant", content: "It shipped." }]);
 });
 
-test("OpenAI chat streams", async () => {
+gptTest("OpenAI chat streams", async () => {
   const n = net({ replies: [chatStream()] });
   const stream = await n.user().wrap(n.gpt(), { session: "s" }).chat.completions.create({ model: MODEL, messages: HISTORY, stream: true });
   const texts = [];
@@ -211,7 +219,7 @@ test("OpenAI chat streams", async () => {
   assert.equal(n.seen.saved[0].messages.at(-1).content, "Noted.");
 });
 
-test("OpenAI responses with plain input", async () => {
+gptTest("OpenAI responses with plain input", async () => {
   const n = net({ replies: [responseReply()] });
   const gpt = n.user().wrap(n.gpt(), { session: "s" });
   const out = await gpt.responses.create({ model: MODEL, instructions: "Be kind.", input: "I prefer WhatsApp" });
@@ -222,7 +230,7 @@ test("OpenAI responses with plain input", async () => {
   assert.deepEqual(n.seen.saved[0].messages, SAVED_TURN);
 });
 
-test("OpenAI responses tool steps and streams", async () => {
+gptTest("OpenAI responses tool steps and streams", async () => {
   const step = responseReply("", [{ type: "function_call", id: "f1", call_id: "c1", name: "lookup", arguments: '{"id": 7}', status: "completed" }]);
   const n = net({ replies: [step, responseReply("It shipped."), responsesStream()] });
   const gpt = n.user().wrap(n.gpt(), { session: "s" });
