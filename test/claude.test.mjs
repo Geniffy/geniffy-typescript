@@ -627,7 +627,8 @@ test("the handlers are the six commands and nothing else, and need a Geniffy cli
 
 test("geniffy loads nothing from @anthropic-ai/sdk, and geniffy/claude only ToolError", () => {
   const imports = (file) => [...readFileSync(new URL(file, import.meta.url), "utf8").matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[0]);
-  assert.deepEqual(imports("../dist/index.js"), []);
+  assert.deepEqual(imports("../dist/index.js"), ['import { wrapClient } from "./wrap.js";']);
+  assert.deepEqual(imports("../dist/wrap.js"), [], "wrap tells a client apart by what it has, and imports no model SDK");
   assert.deepEqual(imports("../dist/claude.js"), ['import { ToolError } from "@anthropic-ai/sdk/resources/beta/messages";',
     'import { BadRequestError, NotFoundError } from "./index.js";']);
 });

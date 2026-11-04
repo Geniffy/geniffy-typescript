@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+- `mem.wrap(client)`: a model client that remembers, in one line. Hand it an Anthropic or OpenAI client and use what
+  comes back the same way: the user's briefing goes in the system prompt before each reply, and each finished run is
+  saved, tool calls included, into one memory for the conversation. On `messages.create`,
+  `chat.completions.create` and `responses.create`, with `stream: true` too. If Geniffy can't be reached the reply goes
+  on without memory, and `onError` hears about it.
+- `changes({ since, limit })`: what ended, was replaced, was done or moved after a cursor. `briefingFull()` carries the
+  cursor to start from.
+- `setTimezone()`, `timezone()`, and `timezone` on `memories.add()` and `session()`: "tomorrow" reads on the person's
+  own clock.
+- `sources.text(id)` or `sources.text({ externalId })`: what a source said, word for word and whole.
+- `sources.learnAgain(id)`: read a source again from the words it holds. It counts like any save.
+- `graph({ history: true })` adds the lines that ended. `resolveDuplicate(id, { same })` and `undoMerge(mergeId)`
+  decide the graph's possible duplicates.
+- Types for what the API added: `date` on a memory, `last`, `unread` and `cursor` on a briefing, `status` on where things
+  stand, `due` and `overdue` on a promise. Needs the API of November 2026.
+
 ## 0.5.1
 
 - The package now describes Geniffy as the memory infrastructure for AI applications and agents.

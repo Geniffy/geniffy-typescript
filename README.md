@@ -72,6 +72,63 @@ last one it sent, 500 at a time, so a session of any length is never sent twice;
 history, what it holds now is saved again rather than lost. Sending the new turns yourself instead:
 `mem.memories.add({ messages: newTurns, session: runId })`.
 
+## One line: wrap your model client
+
+Hand `wrap()` your Anthropic or OpenAI client and use what comes back the same way. Before each reply the user's
+briefing goes in the system prompt, after your own. After the final answer the run is saved, tool calls included.
+
+```ts
+import Anthropic from "@anthropic-ai/sdk";
+import { Geniffy } from "geniffy";
+
+const client = new Geniffy();
+const claude = client.space(user.id).wrap(new Anthropic(), { session: chat.id });
+
+const reply = await claude.messages.create({ model: "claude-opus-5-5", max_tokens: 1024, messages });
+```
+
+```ts
+const gpt = client.space(user.id).wrap(new OpenAI(), { session: chat.id });
+
+await gpt.chat.completions.create({ model: "gpt-5.5", messages });
+await gpt.responses.create({ model: "gpt-5.5", input: "What did I say about refunds?" });
+```
+
+- **Memory is on** `messages.create`, `chat.completions.create` and `responses.create`, with `stream: true` too, and
+  a stream handed on with `toReadableStream()` is saved as well. The rest of the client is its own. The `stream()`
+  helpers start the model before Geniffy can be read, so they are refused rather than quietly left without memory.
+- **`session`** is the conversation, your chat's id. The history you send with every call is not saved again. Without
+  it, each run is a memory of its own.
+- **A run with tools** asks Geniffy once and saves once, when the final answer comes.
+- **If Geniffy can't be reached**, the reply goes on without memory, and `onError` hears about it.
+- **A cached system prompt** stays cached: the memory goes after your blocks.
+- `project: "billing"` keeps the briefing to one project and labels what is saved. `remember: false` only reads, and
+  `briefing: false` only saves.
+- A client with no space is refused, since every user of your app would land in your own memory. For your own memory,
+  pass `{ ownMemory: true }`.
+
+Building on the Vercel AI SDK? `geniffy-ai-sdk` does this for any model the AI SDK supports.
+
+## When something changes
+
+Memory stays current by itself. `changes()` says what ended, was replaced, was done or moved after a cursor, so an agent
+that holds a briefing through a long run hears about it:
+
+```ts
+const held = await mem.briefingFull({ cue: task });
+// ...
+const news = await mem.changes({ since: held.cursor ?? 0 });   // { changes, cursor, more }
+```
+
+Set where a user is once, and "tomorrow" and "the end of the month" read on their clock:
+
+```ts
+await mem.setTimezone("Europe/Berlin");                        // or an offset, "+05:30"; { dateOrder: "MDY" } for 11/12 as November
+await mem.memories.add({ text: "Call me tomorrow", timezone: "America/Los_Angeles" });   // or for one save
+```
+
+`said_at` on a memory is when it was said, and `date` is the day it is about.
+
 ## Spaces: one memory per user
 
 A space is your own name for one of your users. Bind a client to it and every call stays inside it.
@@ -144,6 +201,15 @@ await mem.brief("Priya Nair");                           // what to read before 
 await mem.sources.list();
 await mem.sources.delete(source.id);                     // a source, and what only it taught
 ```
+
+`sources.text(id)` gives a saved prompt, rule or document back word for word and whole, not the facts learned from
+it. `sources.text({ externalId: "doc-1" })` finds it by your own id. `sources.learnAgain(id)` reads one again, for a
+source read before the reader improved or one that failed: what only it taught is taken back and learned anew, and what
+you struck or forgot stays that way.
+
+`graph()` is who and what the memory holds and how they connect. `graph({ history: true })` adds the lines that ended.
+Each of `(await graph()).possible_duplicates` names two nodes that may be one: `resolveDuplicate(pair.id, { same: true })`
+merges them and `undoMerge(mergeId)` takes that back, while `{ same: false }` keeps them apart for good.
 
 ## Files, and Claude's memory tool
 

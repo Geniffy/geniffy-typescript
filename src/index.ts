@@ -11,7 +11,11 @@
  * 408, 429 and 5xx; adding is retried only on 429, so a retry never saves a note twice.
  */
 
-export const VERSION = "0.5.1";
+import { wrapClient, type WrapOptions } from "./wrap.js";
+
+export type { WrapOptions };
+
+export const VERSION = "0.6.0";
 export const DEFAULT_BASE_URL = "https://api.geniffy.com";
 /** Each region's address, by name. An account's memory is stored in the region it was made in, and its key works only
  *  there, so a client calls that region; "in" is the default. */
@@ -37,7 +41,10 @@ export interface Memory {
   /** current, or clash when two memories disagree */
   status: string;
   learned_at?: string | null;
+  /** when it was said */
   said_at?: string | null;
+  /** the day it is about, when it is about one */
+  date?: string | null;
   source?: SourceRef | null;
   /** the sentence it came from (on memories.get) */
   quote?: string | null;
@@ -466,7 +473,9 @@ User: ${question}`;
     return (await this.briefingFull(opts)).briefing;
   }
 
-  /** The same, with its parts: now, due, lessons, episodes and memories, each with its source. */
+  /** The same, with its parts: now (each with its status), due (each with due and overdue), lessons, episodes and
+   *  memories, each with its source; last (the latest sitting), unread (the newest turns not yet read into the rest)
+   *  and cursor (what changes() takes, to hear what ends while you hold this). */
   briefingFull(opts: { project?: string; cue?: string; budgetChars?: number } = {}): Promise<Briefing> {
     return this.request<Briefing>("POST", "/v1/briefing", {
       json: { project: opts.project, cue: opts.cue ?? "", budget_chars: opts.budgetChars ?? 6000 },
@@ -508,9 +517,45 @@ User: ${question}`;
     return (await this.request<{ intention: Intention }>("POST", `/v1/intentions/${Number(id)}`, { json: { status } })).intention;
   }
 
-  /** What the memory holds and what connects to what. Every line has a memory behind it. */
-  graph(): Promise<Graph> {
-    return this.request<Graph>("GET", "/v1/graph");
+  /** Who and what the memory holds, and how they connect, as it is now: nodes, edges, possible_duplicates (pairs to
+   *  decide with resolveDuplicate) and typing (true while older memories are still being sorted). { history: true }
+   *  adds lines that ended: such an edge has current false and until, the day it ended. */
+  graph(opts: { history?: boolean } = {}): Promise<Graph> {
+    return this.request<Graph>("GET", "/v1/graph", { query: { history: opts.history ? "true" : undefined } });
+  }
+
+  /** Decide one of graph()'s possible_duplicates. same: true merges the two, keeping the fuller name and every memory
+   *  and line of both, and returns merge_id, which undoMerge takes. same: false keeps them apart, and the pair is not
+   *  suggested again. */
+  resolveDuplicate(id: number, opts: { same: boolean }): Promise<{ id: number; same: boolean; merge_id: number | null }> {
+    return this.request("POST", `/v1/graph/duplicates/${Number(id)}`, { json: { same: Boolean(opts.same) } });
+  }
+
+  /** The two records apart again, each with its own memories and lines. */
+  undoMerge(mergeId: number): Promise<{ merge_id: number; undone: boolean; already: boolean }> {
+    return this.request("POST", `/v1/graph/merges/${Number(mergeId)}/undo`);
+  }
+
+  /** What changed after a cursor, oldest first: what ended, was replaced, was done, was moved or now clashes. For an
+   *  agent that holds a briefing through a long run: pass briefingFull()'s cursor, act on what comes back, then pass
+   *  the cursor this returns. since 0 reads every change. */
+  changes(opts: { since?: number; limit?: number } = {}): Promise<Changes> {
+    return this.request<Changes>("GET", "/v1/changes", { query: { since: opts.since ?? 0, limit: opts.limit ?? 50 } });
+  }
+
+  /** Where this user is, as setTimezone left it. */
+  timezone(): Promise<Timezone> {
+    return this.request<Timezone>("GET", "/v1/timezone");
+  }
+
+  /** Set where this user is, once, so their dates read right: "tomorrow" said at 22:30 in Los Angeles is the next day
+   *  there, whatever the day is in UTC. timezone is an IANA zone or an offset ("Europe/Berlin", "+05:30"; "" goes back
+   *  to UTC). dateOrder is how they write a numeric date: "DMY", "MDY", or "" for their zone's way. */
+  setTimezone(timezone?: string, opts: { dateOrder?: string } = {}): Promise<Timezone> {
+    if (timezone === undefined && opts.dateOrder === undefined) {
+      throw new TypeError("Pass a timezone (an IANA zone or an offset such as +05:30), dateOrder, or both.");
+    }
+    return this.request<Timezone>("PUT", "/v1/timezone", { json: { timezone, date_order: opts.dateOrder } });
   }
 
   /** Everything held, as the user's own copy: every memory, current or not, with its status and the sentence it
@@ -541,8 +586,23 @@ User: ${question}`;
    *   const run = mem.session("run-42", { title: "Refund agent" });
    *   await run.save(messages);   // after every turn
    */
-  session(id: string, opts: { title?: string } & WithLabels = {}): Session {
+  session(id: string, opts: { title?: string } & WithLabels & WithTimezone = {}): Session {
     return new Session(this, id, opts);
+  }
+
+  /**
+   * A model client that remembers, in one line. Hand it an Anthropic or OpenAI client and use what comes back the same
+   * way:
+   *
+   *   const claude = client.space(user.id).wrap(new Anthropic(), { session: chat.id });
+   *   const reply = await claude.messages.create({ model, max_tokens: 1024, messages });
+   *
+   * Before each reply the user's briefing goes in the system prompt, after your own. After the final answer the run is
+   * saved, tool calls included, into one memory for the session. `stream: true` works as it did. If Geniffy can't be
+   * reached the reply goes on without memory, and onError hears about it.
+   */
+  wrap<T extends object>(client: T, options: WrapOptions = {}): T {
+    return wrapClient(this, client, options);
   }
 
   /** Which of your users have memory, busiest first. */
@@ -619,11 +679,15 @@ export interface State {
   project: string | null;
   goal: string | null;
   focus: string | null;
+  /** the work's state in a line: where it stopped */
+  status?: string | null;
   open: Array<{ text: string; since: string | null }>;
   decisions: Array<{ what: string; why: string | null; when: string | null }>;
+  /** in the order they were said */
   next_steps: string[];
   blockers: string[];
-  done: Array<{ text: string; when: string | null }>;
+  /** what was finished; `by`, the words that closed it */
+  done: Array<{ text: string; when: string | null; by?: string | null }>;
   updated_at: string | null;
 }
 
@@ -670,6 +734,10 @@ export interface Intention {
   trigger: "time" | "context" | "person" | "event" | null;
   /** when it is due, for a time */
   at: string | null;
+  /** when it is due, as the person's own day or time */
+  due?: string | null;
+  /** true when that has passed and it is still open */
+  overdue?: boolean;
   /** its trigger in words: "when testing ends" */
   when: string | null;
   status: "open" | "done" | "dropped" | null;
@@ -708,12 +776,57 @@ export interface Briefing {
   due: Intention[];
   lessons: Lesson[];
   episodes: Episode[];
+  /** the latest sitting, oldest first */
+  last?: Episode[];
+  /** the newest turns, not yet read into the rest */
+  unread?: { at: string | null; turns: Array<{ speaker: string | null; text: string | null }> } | null;
   memories: Memory[];
+  /** what changes() takes, to hear what ends while you hold this */
+  cursor?: number | null;
 }
 
 export interface Graph {
+  /** type: person, company, project, place or other */
   nodes: Array<{ id: string; label: string; type: string; memories: number }>;
-  edges: Array<{ from: string; to: string; label: string; memory_ids: number[] }>;
+  /** current is false, and until is the day it ended, on a line from history: true */
+  edges: Array<{ from: string; to: string; label: string; memory_ids: number[]; current?: boolean; until?: string | null }>;
+  /** two nodes that may be one, a and b by their ids, to decide with resolveDuplicate() */
+  possible_duplicates?: Array<{ id: number; a: string; b: string; reason: string }>;
+  /** true while older memories are still being sorted */
+  typing?: boolean;
+}
+
+/** Something that stopped being true: what ended, was replaced, was done, was moved or now clashes. */
+export interface Change {
+  id: number;
+  at: string;
+  /** replaced, ended, done, scheduled, moved or clash */
+  change: string;
+  /** memory, rule, promise, or where_things_stand */
+  kind: string;
+  was?: string | null;
+  now?: string | null;
+  because?: string | null;
+  /** the day it ends, when that is still to come */
+  until?: string | null;
+  memory_id?: number | null;
+  field?: string | null;
+  project?: string | null;
+  source: SourceRef;
+}
+
+export interface Changes {
+  changes: Change[];
+  /** pass this as `since` next time */
+  cursor: number;
+  more: boolean;
+}
+
+/** Where a user is, so their dates read right. */
+export interface Timezone {
+  space?: string | null;
+  timezone: string | null;
+  date_order: string | null;
 }
 
 export interface SpaceRow {
@@ -765,16 +878,23 @@ export interface WithLabels {
   labels?: Labels;
 }
 
+/** Where it was said: an IANA zone or an offset ("America/Los_Angeles", "+05:30"), so "tomorrow" and "the end of the
+ *  month" read on that person's clock. Left out: the offset saidAt or the messages' times carry, else the zone
+ *  setTimezone gave them, else UTC. */
+export interface WithTimezone {
+  timezone?: string;
+}
+
 export type AddInput =
   | string
-  | ({ text: string; title?: string } & SaidAt & ExternalId & WithLabels)
+  | ({ text: string; title?: string } & SaidAt & ExternalId & WithLabels & WithTimezone)
   | ({ url: string; title?: string } & ExternalId & WithLabels)
   /** A conversation as your framework already holds it. System and developer messages are skipped, and
    *  who said what is kept, so the user's words become facts about the user and not about your assistant. */
-  | ({ messages: ChatMessage[]; title?: string } & SaidAt & ExternalId & WithLabels)
+  | ({ messages: ChatMessage[]; title?: string } & SaidAt & ExternalId & WithLabels & WithTimezone)
   /** The next turns of an agent's or a chat's session: each call adds its messages to one memory for the whole
    *  session, however long it gets, so send only what is new since the last call (session().save() works that out). */
-  | ({ messages: ChatMessage[]; session: string; title?: string } & WithLabels);
+  | ({ messages: ChatMessage[]; session: string; title?: string } & WithLabels & WithTimezone);
 
 // The body the API takes: saidAt goes as said_at, a Date as its moment in UTC; externalId as external_id.
 function addBody(input: AddInput): Record<string, unknown> {
@@ -950,6 +1070,8 @@ export class Sections {
 // deleteLabelled() or files.deletePrefix() makes, so a filter that somehow keeps matching cannot loop for ever.
 const DELETE_CALLS = 1000;
 
+const TEXT_PAGE = 100_000;    // the most characters one call returns
+
 export class Sources {
   constructor(private readonly client: Geniffy) {}
 
@@ -1014,6 +1136,32 @@ export class Sources {
       throw new NotFoundError("No source in this space has that external_id.", { status: 404, code: "not_found" });
     }
     return sources[0];
+  }
+
+  /** What a source said, word for word and whole, by its id or as { externalId }: a saved prompt, rule or document back
+   *  as it went in, not the facts learned from it. A conversation comes turn by turn with who said each. Secrets are
+   *  masked and a forgotten person is redacted, as in every other read. */
+  async text(ref: SourceLookup): Promise<string> {
+    const { id, externalId } = lookup(ref);
+    const sid = id !== undefined ? id : (await this.get({ externalId: externalId as string })).id;
+    let out = "";
+    let offset: number | null = 0;
+    while (offset !== null) {
+      const page: { text: string; next: number | null } = await this.client.request(
+        "GET", `/v1/sources/${encodeURIComponent(sid)}/text`, { query: { offset, limit: TEXT_PAGE } });
+      out += page.text ?? "";
+      offset = page.next ?? null;
+    }
+    return out;
+  }
+
+  /** Read a source again from the words it holds, for one read before the reader improved or one that failed. What only
+   *  it taught is taken back and it is learned anew under the same id, so wait() on it as on a new source. It counts
+   *  like any save. What you struck or forgot stays that way. */
+  async learnAgain(ref: SourceLookup): Promise<Source> {
+    const { id, externalId } = lookup(ref);
+    const sid = id !== undefined ? id : (await this.get({ externalId: externalId as string })).id;
+    return (await this.client.request<{ source: Source }>("POST", `/v1/sources/${encodeURIComponent(sid)}/learn`)).source;
   }
 
   /** Delete a source and every memory learned only from it, by its id or as { externalId }: the call for a
@@ -1164,11 +1312,13 @@ export class Session {
   readonly id: string;
   readonly title?: string;
   readonly labels?: Labels;
+  readonly timezone?: string;
 
-  constructor(private readonly client: Geniffy, id: string, opts: { title?: string } & WithLabels = {}) {
+  constructor(private readonly client: Geniffy, id: string, opts: { title?: string } & WithLabels & WithTimezone = {}) {
     this.id = String(id);
     this.title = opts.title;
     this.labels = opts.labels;
+    this.timezone = opts.timezone;
   }
 
   /** Sends what is new; resolves to the session's source, or null when nothing was new. */
@@ -1182,6 +1332,7 @@ export class Session {
       const input: AddInput = { messages: part, session: this.id };
       if (this.title) input.title = this.title;
       if (this.labels) input.labels = this.labels;
+      if (this.timezone) input.timezone = this.timezone;
       source = await this.client.memories.add(input);
       this.#last = stable(part[part.length - 1]);
       this.#at = from + i + part.length;

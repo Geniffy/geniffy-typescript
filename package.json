@@ -1,6 +1,6 @@
 {
   "name": "geniffy",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "The official TypeScript and JavaScript SDK for Geniffy, the memory infrastructure for AI applications and agents.",
   "type": "module",
   "main": "./dist/index.js",
@@ -15,14 +15,28 @@
       "import": "./dist/claude.js"
     }
   },
-  "files": ["dist", "README.md"],
+  "files": [
+    "dist",
+    "README.md"
+  ],
   "sideEffects": false,
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/client.test.mjs test/claude.test.mjs test/briefing.test.mjs test/session-usage.test.mjs test/regions-search.test.mjs"
+    "test": "npm run build && node --test test/client.test.mjs test/claude.test.mjs test/briefing.test.mjs test/session-usage.test.mjs test/regions-search.test.mjs test/changes-timezone-graph.test.mjs test/wrap.test.mjs"
   },
-  "keywords": ["memory", "ai", "agents", "llm", "rag", "geniffy", "claude", "memory-tool"],
+  "keywords": [
+    "memory",
+    "ai",
+    "agents",
+    "llm",
+    "rag",
+    "geniffy",
+    "claude",
+    "memory-tool"
+  ],
   "homepage": "https://docs.geniffy.com/sdks/typescript",
   "repository": {
     "type": "git",
@@ -37,10 +51,13 @@
     "@anthropic-ai/sdk": ">=0.72.0"
   },
   "peerDependenciesMeta": {
-    "@anthropic-ai/sdk": { "optional": true }
+    "@anthropic-ai/sdk": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^0.131.0",
+    "openai": "^7.50.0",
     "typescript": "^5.6.0"
   }
 }
