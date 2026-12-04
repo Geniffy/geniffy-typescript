@@ -1069,13 +1069,19 @@ export interface Skill {
   card: string;
 }
 
-/** What /v1/skills/match takes: the error as the agent saw it (its first and last lines, when it is long, since a
- *  traceback or a test run says what went wrong at its end), then the command on a line of its own. */
+const ERROR_LINE = /^\s*E\s{2,}\S|\b\w*(Error|Exception)\b|\bfatal\b|\bcannot\b|\bnot found\b|\bno such\b|\bFAIL(ED)?\b/i;
+
+/** What /v1/skills/match takes: the error as the agent saw it, then the command on a line of its own. A long error goes
+ *  as its first and last lines and, from between them, the lines that read as an error: a traceback or a test run says
+ *  what went wrong at its end, pytest's collection errors in the middle. */
 function matchBody(error: string, opts: { command?: string; project?: string; limit?: number }): Record<string, unknown> {
   const lines = String(error ?? "").split("\n").map((l) => l.trimEnd()).filter((l) => l.trim());
-  const said = lines.length > 15
-    ? `${lines.slice(0, 7).join("\n").slice(0, 1200)}\n...\n${lines.slice(-8).join("\n").slice(-1200)}`
-    : lines.join("\n").slice(0, 2500);
+  let said = lines.join("\n").slice(0, 2500);
+  if (lines.length > 15) {
+    const middle = lines.slice(6, -6).filter((l) => ERROR_LINE.test(l)).slice(0, 6);
+    said = [lines.slice(0, 6).join("\n").slice(0, 1000), "...", ...(middle.length ? [middle.join("\n").slice(0, 1000), "..."] : []),
+            lines.slice(-6).join("\n").slice(-1000)].join("\n");
+  }
   const cmd = (opts.command ?? "").trim();
   const text = `${said}${cmd ? `\n$ ${cmd.slice(0, 500)}` : ""}`.trim();
   if (!text) throw new TypeError("Pass the error your agent saw, as the tool printed it.");
