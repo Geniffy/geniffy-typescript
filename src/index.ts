@@ -15,7 +15,7 @@ import { wrapClient, type WrapOptions } from "./wrap.js";
 
 export type { WrapOptions };
 
-export const VERSION = "0.6.0";
+export const VERSION = "0.7.0";
 export const DEFAULT_BASE_URL = "https://api.geniffy.com";
 /** Each region's address, by name. An account's memory is stored in the region it was made in, and its key works only
  *  there, so a client calls that region; "in" is the default. */
@@ -292,6 +292,9 @@ export class Geniffy {
   readonly keys: Keys;
   /** The sections profiles are grouped into: every user's on the plain client, one user's on client.space(id) */
   readonly sections: Sections;
+  /** Skills: how-tos a run proved, with their steps, how to check them and their proof; matched to an error the
+   *  moment a tool fails */
+  readonly skills: Skills;
   readonly maxRetries: number;
   readonly timeout: number;
   /** The one of your users this client is bound to, or "" for your own memory. */
@@ -321,6 +324,7 @@ export class Geniffy {
     this.files = new Files(this);
     this.keys = new Keys(this);
     this.sections = new Sections(this);
+    this.skills = new Skills(this);
   }
 
   /**
@@ -1030,6 +1034,141 @@ export class Keys {
   async revoke(id: number): Promise<void> {
     await this.client.request("DELETE", `/v1/keys/${Math.trunc(id)}`);
   }
+}
+
+/** The files, commands, names and errors a skill uses, exactly as the run wrote them. */
+export interface SkillMentions {
+  errors: string[];
+  files: string[];
+  commands: string[];
+  symbols: string[];
+}
+
+/** A how-to a run proved: its steps, how to check it, and the proof that it worked. */
+export interface Skill {
+  id: number;
+  project: string | null;
+  statement: string | null;
+  applies_when: string | null;
+  why: string | null;
+  steps: string[];
+  check: string | null;
+  proof: Array<Record<string, unknown>>;
+  mentions: SkillMentions;
+  /** goes up when a later run changes it */
+  version: number;
+  /** how many times it was handed to an agent */
+  uses: number;
+  /** how many times the work it was handed for then passed */
+  helped: number;
+  /** how many times the same error came back after it was handed out */
+  failed: number;
+  /** live, or parked while something it names is missing */
+  review: string;
+  /** the skill as an agent reads it: put it straight into a prompt */
+  card: string;
+}
+
+/** What /v1/skills/match takes: the error as the agent saw it (its first and last lines, when it is long, since a
+ *  traceback or a test run says what went wrong at its end), then the command on a line of its own. */
+function matchBody(error: string, opts: { command?: string; project?: string; limit?: number }): Record<string, unknown> {
+  const lines = String(error ?? "").split("\n").map((l) => l.trimEnd()).filter((l) => l.trim());
+  const said = lines.length > 15
+    ? `${lines.slice(0, 7).join("\n").slice(0, 1200)}\n...\n${lines.slice(-8).join("\n").slice(-1200)}`
+    : lines.join("\n").slice(0, 2500);
+  const cmd = (opts.command ?? "").trim();
+  const text = `${said}${cmd ? `\n$ ${cmd.slice(0, 500)}` : ""}`.trim();
+  if (!text) throw new TypeError("Pass the error your agent saw, as the tool printed it.");
+  const body: Record<string, unknown> = { text: text.slice(0, 4000), k: Math.max(1, Math.min(10, Math.trunc(opts.limit ?? 3))) };
+  if (opts.project) body.project = opts.project;
+  return body;
+}
+
+/** Skills: how-tos a run proved, each with its steps, how to check it and the proof that it worked. A coding agent
+ *  with a Geniffy add-on gets them by itself; so does any agent of yours that saves its runs with `session().save()`
+ *  or `wrap()`, tool calls and results included. When one of its tools fails, `match()` the error and put each card
+ *  into the agent's next prompt; once it is clear whether that fixed it, say so with `outcome()`:
+ *
+ *      const found = await mem.skills.match(error, { command, project: "checkout" });
+ *      const hint = found.map((s) => s.card).join("\n\n");
+ *      ...
+ *      await mem.skills.outcome(found[0].id, { helped: true });
+ */
+export class Skills {
+  constructor(private readonly client: Geniffy) {}
+
+  /** This memory's skills, strongest first, each with its card. */
+  async list(opts: { project?: string; limit?: number } = {}): Promise<Skill[]> {
+    return (await this.client.request<{ skills: Skill[] }>("GET", "/v1/skills",
+      { query: { project: opts.project, limit: opts.limit ?? 50 } })).skills;
+  }
+
+  /** The skills that bear on an error, best first, the moment it appears. One comes back only when the error's own
+   *  words agree with what it is for, so the same error seen again brings its fix and an unrelated one brings an
+   *  empty list. Read, not written by a model: fast enough for every failed tool call. Leave secrets out. */
+  async match(error: string, opts: { command?: string; project?: string; limit?: number } = {}): Promise<Skill[]> {
+    return (await this.client.request<{ skills: Skill[] }>("POST", "/v1/skills/match", { json: matchBody(error, opts) })).skills;
+  }
+
+  /** Say whether the files and names a skill uses are still there. Something gone parks the skill (never handed out)
+   *  until it is found again; still gone a day later, it retires. */
+  check(id: number, opts: { ok: boolean; missing?: string[] }): Promise<{ id: number | null; status: string | null; review: string | null; missing: string[] }> {
+    return this.client.request("POST", `/v1/skills/${Math.trunc(id)}/check`,
+      { json: { ok: Boolean(opts.ok), missing: (opts.missing ?? []).map(String).slice(0, 12) } });
+  }
+
+  /** Say what happened after a skill was handed out: helped when the work it was for then passed, not when the same
+   *  error came back. Both are counted on the skill; one that fails three times without ever helping retires. */
+  outcome(id: number, opts: { helped: boolean }): Promise<{ id: number | null; status: string | null; helped: number; failed: number }> {
+    return this.client.request("POST", `/v1/skills/${Math.trunc(id)}/outcome`, { json: { helped: Boolean(opts.helped) } });
+  }
+
+  /** A month of skills in numbers (UTC): learned, handed (to an agent, for an error), helped (the work then passed),
+   *  failed (the same error came back), parked, restored and retired; live_now and parked_now; and `top`, the skills that
+   *  helped most that month. `month` is "YYYY-MM"; left out, this month. */
+  report(opts: { month?: string; project?: string } = {}): Promise<SkillReport> {
+    return this.client.request<SkillReport>("GET", "/v1/skills/report", { query: { month: opts.month, project: opts.project } });
+  }
+
+  /** The skills that retired, latest first, each with `retired_by` (check: its code was gone; outcome: it failed three
+   *  times without ever helping; person), `retired_at` and what was missing. */
+  async retired(opts: { project?: string; limit?: number } = {}): Promise<RetiredSkill[]> {
+    return (await this.client.request<{ skills: RetiredSkill[] }>("GET", "/v1/skills/retired",
+      { query: { project: opts.project, limit: opts.limit ?? 50 } })).skills;
+  }
+
+  /** Stop handing a skill out. It stays as history, and `restore()` brings it back. */
+  retire(id: number): Promise<{ id: number | null; status: string | null; review: string | null }> {
+    return this.client.request("POST", `/v1/skills/${Math.trunc(id)}/review`, { json: { action: "retire" } });
+  }
+
+  /** Bring back a skill that retired, for any reason: live again, its failures forgiven. */
+  restore(id: number): Promise<{ id: number | null; status: string | null; review: string | null }> {
+    return this.client.request("POST", `/v1/skills/${Math.trunc(id)}/review`, { json: { action: "restore" } });
+  }
+}
+
+/** A skill that retired, with who retired it and when. */
+export interface RetiredSkill extends Skill {
+  retired_by: "check" | "outcome" | "person" | null;
+  retired_at: string | null;
+  missing: string[];
+}
+
+/** A month of skills, in numbers. */
+export interface SkillReport {
+  month: string;
+  project: string | null;
+  learned: number;
+  handed: number;
+  helped: number;
+  failed: number;
+  parked: number;
+  restored: number;
+  retired: number;
+  live_now: number;
+  parked_now: number;
+  top: Array<{ id: number; project: string | null; statement: string | null; handed: number; helped: number; failed: number }>;
 }
 
 /** A section a profile is grouped into. */

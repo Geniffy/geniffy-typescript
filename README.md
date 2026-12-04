@@ -109,6 +109,26 @@ await gpt.responses.create({ model: "gpt-5.5", input: "What did I say about refu
 
 Building on the Vercel AI SDK? `geniffy-ai-sdk` does this for any model the AI SDK supports.
 
+## Skills: what worked, at the moment it is needed
+
+An agent that saves its runs, tool calls and results included (`session().save()` or `wrap()`), gets skills: a fix a
+run proved, kept with its steps, how to check it and the line that proved it. When one of your agent's tools fails, ask
+for the skills that bear on that error and put their cards into its next prompt:
+
+```ts
+const found = await mem.skills.match(error, { command, project: "checkout" });   // [] when nothing fits
+const hint = found.map((s) => s.card).join("\n\n");
+// ...
+await mem.skills.outcome(found[0].id, { helped: true });   // or false when the same error came back
+```
+
+- **The error's own words decide**, so the same error seen again brings its fix and an unrelated one brings nothing.
+  Read, not written by a model, so it is fast enough for every failed call. Leave secrets out of what you send.
+- **Skills keep score.** `helped` and `failed` are counted on each one, and a skill that fails three times without ever
+  helping retires.
+- `skills.list({ project })` lists them; `skills.check(id, { ok: false, missing })` parks one whose files or names are
+  gone. The coding-agent add-ons (Claude Code, Cursor, Codex, OpenCode) do all of this by themselves.
+
 ## When something changes
 
 Memory stays current by itself. `changes()` says what ended, was replaced, was done or moved after a cursor, so an agent
