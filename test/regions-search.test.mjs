@@ -114,6 +114,17 @@ test("searchFull brings lessons, stories and promises; search is unchanged", asy
   assert.equal(out.intentions[0].what, "Call Asha on Monday");
   assert.deepEqual(calls[0].body, { q: "payment", limit: 5 });
   assert.deepEqual((await g.search("payment")).map((m) => m.text), ["Asha pays on Monday."]);
+  assert.deepEqual(out.saved, [], "an API from before 0.8.0 sends no saved text");
+});
+
+test("searchFull brings saved text found by its own words, from the moment it is saved", async () => {
+  const said = { text: "Rahim owes 450 taka, to pay next Monday.", status: "saved",
+                 source: { id: "src_1", kind: "note", title: "Rahim owes 450 taka, to pay next Monday." } };
+  const fetch = async () => new Response(JSON.stringify({ ...FOUND, memories: [], counts: {}, total: 0, saved: [said] }),
+                                         { status: 200, headers: { "content-type": "application/json" } });
+  const out = await new Geniffy({ apiKey: KEY, fetch }).searchFull("What does Rahim owe?");
+  assert.deepEqual(out.memories, []);
+  assert.deepEqual(out.saved, [said]);
 });
 
 test("the typings that ship give SearchFull its own doc and leave MemoryHealth its", async () => {

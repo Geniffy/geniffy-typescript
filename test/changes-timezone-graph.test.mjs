@@ -102,3 +102,28 @@ test("the graph's history and duplicates", async () => {
   assert.equal((await g.undoMerge(8)).undone, true);
   assert.equal(calls.at(-1).path, "/v1/graph/merges/8/undo");
 });
+
+test("a user is named, so what is said of them by name is theirs", async () => {
+  const calls = [];
+  const fetch = async (url, init) => {
+    const u = new URL(url);
+    calls.push({ method: init.method, path: u.pathname, raw: String(url), body: init.body ? JSON.parse(init.body) : undefined });
+    const out = { space: "rina.das@example.com", name: "Rina Das", about: null, timezone: null, date_order: null };
+    return new Response(JSON.stringify(init.method === "PATCH" ? { ...out, released: 2 } : out),
+                        { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const g = new Geniffy({ apiKey: KEY, baseURL: "https://api.test", fetch, maxRetries: 0 });
+  const rina = g.space("rina.das@example.com");
+  assert.equal((await rina.setPerson("Rina Das", { about: "A patient of Dr Mehta's clinic." })).released, 2);
+  assert.equal(calls.at(-1).method, "PATCH");
+  assert.ok(calls.at(-1).raw.endsWith("/v1/spaces/rina.das%40example.com"));
+  assert.deepEqual(calls.at(-1).body, { name: "Rina Das", about: "A patient of Dr Mehta's clinic." });
+  assert.equal((await rina.person()).name, "Rina Das");
+  assert.equal(calls.at(-1).method, "GET");
+  await rina.setPerson(undefined, { about: "" });            // "" clears, and is sent; only what is passed changes
+  assert.deepEqual(calls.at(-1).body, { about: "" });
+  assert.throws(() => rina.setPerson(), /name, about/);
+  assert.throws(() => g.setPerson("Me"), /client\.space\("customer_1042"\)\.setPerson/);
+  await g.space("+14155550123").setPerson("Rahim");
+  assert.ok(calls.at(-1).raw.endsWith("/v1/spaces/%2B14155550123"));
+});

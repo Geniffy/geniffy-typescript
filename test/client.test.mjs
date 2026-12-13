@@ -433,3 +433,59 @@ test("waiting asks Geniffy to hold the call, so one call is enough", async () =>
   await g.sources.wait(SOURCE.id, { timeoutMs: 3_000 });
   assert.equal(calls[1].url.searchParams.get("wait"), "3.0", "and never past the caller's own deadline");
 });
+
+// ── refusals that say what to do next (production contracts, contract 6) ──────
+// a .env file is read through process.getBuiltinModule, which Node has from 20.16 and 22.3 (CI also runs Node 18)
+test("the key comes from apiKey, then GENIFFY_API_KEY, then a .env file where the program runs",
+  { skip: typeof process.getBuiltinModule !== "function" && "this Node reads no .env file" }, async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "geniffy-env-"));
+  const was = process.cwd();
+  delete process.env.GENIFFY_API_KEY;
+  process.chdir(dir);
+  try {
+    const seen = [];
+    const fetch = async (url, init) => { seen.push(init.headers.Authorization); return new Response("{}", { status: 200 }); };
+    assert.throws(() => new Geniffy({ fetch }), /a \.env file in the folder you run from/);
+    writeFileSync(join(dir, ".env"), 'OTHER=1\nexport GENIFFY_API_KEY="gnf_live_' + "e".repeat(43) + '"  # mine\n');
+    await new Geniffy({ fetch, baseURL: "https://api.test" }).me();
+    assert.equal(seen.at(-1), "Bearer gnf_live_" + "e".repeat(43), "quotes, export and a comment are what a .env file holds");
+    process.env.GENIFFY_API_KEY = `  '${KEY}'\n`;
+    await new Geniffy({ fetch, baseURL: "https://api.test" }).me();
+    assert.equal(seen.at(-1), `Bearer ${KEY}`, "the environment wins over the file, tidied of its quotes");
+    await new Geniffy({ apiKey: "gnf_live_" + "a".repeat(43), fetch, baseURL: "https://api.test" }).me();
+    assert.equal(seen.at(-1), "Bearer gnf_live_" + "a".repeat(43), "and apiKey wins over both");
+  } finally {
+    process.chdir(was);
+    delete process.env.GENIFFY_API_KEY;
+  }
+});
+
+test("the docs' placeholder is refused before any call; an unknown shape of key is the API's to judge", () => {
+  const fetch = async () => { throw new Error("no call"); };
+  for (const placeholder of ["gnf_live_...", "gnf_live_\u2026", "YOUR_API_KEY", "<your key>", "your-key-here"]) {
+    assert.throws(() => new Geniffy({ apiKey: placeholder, fetch }),
+      (e) => e instanceof AuthenticationError && /the example from the docs/.test(e.message), placeholder);
+  }
+  new Geniffy({ apiKey: "gnf_test_" + "k".repeat(43), fetch });
+});
+
+test("a space that cannot travel in a header is refused in the API's own words", async () => {
+  const { g, calls } = make(() => [200, { name: "Omkar" }]);
+  for (const name of ["\u09b0\u09b9\u09bf\u09ae", "caf\u00e9", "a\tb"]) {
+    assert.throws(() => g.space(name),
+      (e) => e instanceof BadRequestError && e.code === "bad_space" && /rina\.das@example\.com/.test(e.message), name);
+  }
+  await g.space("rina.das+clinic@example.com").me();
+  await g.space("+14155550123").me();
+  assert.deepEqual(calls.map((c) => c.headers["X-Geniffy-Space"]), ["rina.das+clinic@example.com", "+14155550123"]);
+});
+
+test("a call that never arrived says why, with the system's own code", async () => {
+  const fetch = async () => { const e = new TypeError("fetch failed"); e.cause = { code: "ENOTFOUND" }; throw e; };
+  const g = new Geniffy({ apiKey: KEY, baseURL: "https://api.test", fetch, maxRetries: 0 });
+  await assert.rejects(g.me(), (e) => e.name === "APIConnectionError" &&
+    e.message === "Couldn't reach Geniffy at https://api.test: fetch failed (ENOTFOUND).");
+});

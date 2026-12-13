@@ -1,19 +1,33 @@
 {
   "name": "geniffy",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "The official TypeScript and JavaScript SDK for Geniffy, the memory infrastructure for AI applications and agents.",
   "type": "module",
-  "main": "./dist/index.js",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
     },
     "./claude": {
-      "types": "./dist/claude.d.ts",
-      "import": "./dist/claude.js"
-    }
+      "import": {
+        "types": "./dist/claude.d.ts",
+        "default": "./dist/claude.js"
+      },
+      "require": {
+        "types": "./dist/cjs/claude.d.ts",
+        "default": "./dist/cjs/claude.js"
+      }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
@@ -24,8 +38,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/client.test.mjs test/claude.test.mjs test/briefing.test.mjs test/session-usage.test.mjs test/regions-search.test.mjs test/changes-timezone-graph.test.mjs test/wrap.test.mjs test/skills.test.mjs"
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node scripts/cjs.mjs",
+    "test": "npm run build && node --test test/client.test.mjs test/claude.test.mjs test/briefing.test.mjs test/session-usage.test.mjs test/regions-search.test.mjs test/changes-timezone-graph.test.mjs test/wrap.test.mjs test/skills.test.mjs test/cjs.test.cjs"
   },
   "keywords": [
     "memory",

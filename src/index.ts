@@ -15,7 +15,7 @@ import { wrapClient, type WrapOptions } from "./wrap.js";
 
 export type { WrapOptions };
 
-export const VERSION = "0.7.0";
+export const VERSION = "0.8.0";
 export const DEFAULT_BASE_URL = "https://api.geniffy.com";
 /** Each region's address, by name. An account's memory is stored in the region it was made in, and its key works only
  *  there, so a client calls that region; "in" is the default. */
@@ -133,6 +133,9 @@ export interface Answer {
   /** null when nothing you added supports an answer; `message` then says so */
   answer: string | null;
   message: string | null;
+  /** When there is no answer, why: never_told (nothing added says it), forgotten (forgotten on request),
+   *  out_of_date (what was said no longer holds) or held (it reads as someone else's private detail). */
+  why?: "never_told" | "forgotten" | "out_of_date" | "held" | null;
   memories: Memory[];
   clash: boolean;
 }
@@ -167,8 +170,15 @@ export interface ClientOptions {
 
 const INTEGRATION = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._+-]{0,31}$/;
 
+/** The API's own words for a space name it refuses, so a name refused here reads as one refused there. */
+export const BAD_SPACE = "A space is your own name for one of your users: up to 128 letters, digits, dots, dashes, " +
+  "underscores, @ or +, starting with a letter, a digit or +, like customer_1042, rina.das@example.com or +14155550123.";
+
 // One of your users, by your own name for them: a string, or an integer id. A blank one is refused, not
-// read as no space: a client with no space reads YOUR memory, so a user with no id would land in it.
+// read as no space: a client with no space reads YOUR memory, so a user with no id would land in it. Only what cannot
+// travel at all is refused here besides: a space goes in a header, and fetch throws a bare TypeError for a header
+// holding a letter outside ASCII ("Couldn't reach Geniffy: TypeError." for a Bengali name; outsider test, 12 Dec
+// 2026). The rest of the rule is the API's to apply, so a name a later API allows is never refused by this one.
 function spaceName(space: unknown, what: string): string {
   const named = typeof space === "number" && Number.isSafeInteger(space) ? String(space) : space;
   if (typeof named !== "string") {
@@ -180,7 +190,75 @@ function spaceName(space: unknown, what: string): string {
     throw new TypeError(`${what} got a blank space. A client with no space reads your own memory, so a user ` +
       "with no id would land in it. Pass the user's id, or use the client itself for your own memory.");
   }
+  if (!/^[\x20-\x7e]+$/.test(name)) {
+    throw new BadRequestError(BAD_SPACE + " This one has letters outside A to Z: name the space by your own id for " +
+      "the person (a number, an email address or a phone number), and keep their name in what you save.",
+      { code: "bad_space" });
+  }
   return name;
+}
+
+// The docs' own stand-in for a key, and the usual others. Sent, each is refused by the API with a sentence that only
+// says the key is wrong; caught here, the client says where the stand-in came from before any call. Only these are
+// refused here: whether a real-looking key works is the API's to say, so a key of a shape this version does not know
+// is never turned away by it.
+const PLACEHOLDER = /^(?:gnf_live_)?(?:\.{2,}|\u2026|x{3,}|\*{3,}|<[^>]*>|\{[^}]*\}|\[[^\]]*\]|(?:your|my)?[_-]?(?:geniffy)?[_-]?(?:api)?[_-]?(?:key|token|secret)(?:[_-]?here)?)$/i;
+const KEY_HOME = "Make one at https://geniffy.com/app/api/keys (in the Geniffy app: API, Keys).";
+
+// A key as it was meant: without the quotes or spaces a .env file, a shell or a copy and paste left around it.
+function tidyKey(key: string): string {
+  let k = key.trim();
+  while (k.length >= 2 && k[0] === k[k.length - 1] && "\"'`".includes(k[0]!)) k = k.slice(1, -1).trim();
+  return k.replace(/^["'`]+|["'`]+$/g, "").replace(/\s+/g, "");
+}
+
+// GENIFFY_API_KEY from a .env file in the folder the program runs in, on Node (20.16 and later, 22.3 and later), and
+// the file's path. Only that one line is read, and nothing is put in the environment: the file is where a key is kept,
+// not a configuration this client applies. Elsewhere (a browser, an edge runtime, an older Node) there is none.
+function dotenvKey(): [string, string] {
+  const g = globalThis as { process?: { cwd?: () => string; getBuiltinModule?: (id: string) => unknown } };
+  try {
+    const fs = g.process?.getBuiltinModule?.("node:fs") as { readFileSync?: (p: string, e: string) => string } | undefined;
+    const path = g.process?.getBuiltinModule?.("node:path") as { join?: (...p: string[]) => string } | undefined;
+    const cwd = g.process?.cwd?.();
+    if (!fs?.readFileSync || !path?.join || !cwd) return ["", ""];
+    const file = path.join(cwd, ".env");
+    for (const line of fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/)) {
+      const m = /^\s*(?:export\s+)?GENIFFY_API_KEY\s*=\s*(.*)$/.exec(line);
+      if (!m) continue;
+      let value = m[1]!.trim();
+      const q = value[0];
+      if (q === '"' || q === "'") {
+        const end = value.indexOf(q, 1);
+        value = end > 0 ? value.slice(1, end) : value.slice(1);
+      } else {
+        value = value.split(/\s+#/)[0]!;
+      }
+      return [tidyKey(value), file];
+    }
+  } catch {
+    // no .env file, or one that can't be read: as if there were none
+  }
+  return ["", ""];
+}
+
+// The key: apiKey, else GENIFFY_API_KEY, else GENIFFY_API_KEY in a .env file where the program runs. Each is used only
+// when the one before it is not set, so a key passed or set in the environment always wins.
+function apiKey(given: string | undefined): string {
+  let said = given?.trim() ? "apiKey" : "GENIFFY_API_KEY";
+  let key = tidyKey((given?.trim() ? given : env("GENIFFY_API_KEY")) ?? "");
+  if (!key) {
+    const [fromFile, file] = dotenvKey();
+    [key, said] = [fromFile, `GENIFFY_API_KEY in ${file}`];
+  }
+  if (!key) {
+    throw new AuthenticationError("No API key. Pass { apiKey }, set GENIFFY_API_KEY, or put the line " +
+      `GENIFFY_API_KEY=gnf_live_... in a .env file in the folder you run from. ${KEY_HOME}`);
+  }
+  if (PLACEHOLDER.test(key)) {
+    throw new AuthenticationError(`${said} holds "${key.slice(0, 24)}", the example from the docs, not a key. ${KEY_HOME}`);
+  }
+  return key;
 }
 
 // ── errors ────────────────────────────────────────────────────────────────────
@@ -239,6 +317,16 @@ function errorFrom(status: number, body: Record<string, unknown>, requestId?: st
 
 // ── the client ────────────────────────────────────────────────────────────────
 const RETRY_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+
+// Why a call never arrived, in words: the name and the reason, and the system's own code beneath it (fetch says only
+// "fetch failed", and Node keeps ENOTFOUND or ECONNREFUSED in its cause). "Couldn't reach Geniffy: TypeError." told
+// nobody anything (outsider test, 12 Dec 2026).
+function unreached(base: string, cause: unknown, timedOut: boolean, timeout: number): string {
+  if (timedOut) return `Geniffy at ${base} did not answer within ${Math.round(timeout / 1000)} seconds.`;
+  const e = cause as { name?: string; message?: string; cause?: { code?: string; message?: string } } | undefined;
+  const why = [e?.message || e?.name || "network error", e?.cause?.code || e?.cause?.message].filter(Boolean);
+  return `Couldn't reach Geniffy at ${base}: ${why.join(" (")}${why.length > 1 ? ")" : ""}.`;
+}
 
 function env(name: string): string | undefined {
   const g = globalThis as { process?: { env?: Record<string, string | undefined> } };
@@ -305,10 +393,7 @@ export class Geniffy {
   readonly #fetch: typeof fetch;
 
   constructor(opts: ClientOptions = {}) {
-    const key = (opts.apiKey ?? env("GENIFFY_API_KEY") ?? "").trim();
-    if (!key) {
-      throw new GeniffyError("No API key. Pass { apiKey } or set GENIFFY_API_KEY. Make one in the Geniffy app under Connect, API keys.");
-    }
+    const key = apiKey(opts.apiKey);
     this.#opts = opts;
     this.#key = key;
     this.#base = baseAddress(opts.baseURL, opts.region);
@@ -337,8 +422,8 @@ export class Geniffy {
    *     const answer = await mem.ask("How should we reach them?");
    *
    * `space` is your own name for that user and nothing is read into it: the id you already give them,
-   * up to 128 letters, digits, dots, dashes or underscores, so an id rather than an email. A blank one
-   * (or undefined, or null) throws rather than reading your own memory.
+   * up to 128 letters, digits, dots, dashes, underscores, @ or +, so an id, an email address or a phone number. A
+   * blank one (or undefined, or null) throws rather than reading your own memory.
    */
   space(space: string | number): Geniffy {
     return new Geniffy({ ...this.#opts, apiKey: this.#key, space: spaceName(space, "space()") });
@@ -376,7 +461,7 @@ export class Geniffy {
           await sleep(delay(attempt));
           continue;
         }
-        throw new APIConnectionError(`Couldn't reach Geniffy: ${(cause as Error)?.name ?? "network error"}.`, { cause });
+        throw new APIConnectionError(unreached(this.#base, cause, ctrl.signal.aborted, this.timeout), { cause });
       }
       clearTimeout(timer);
       const retry = response.status === 429 || (method !== "POST" && method !== "PATCH" && RETRY_STATUS.has(response.status));
@@ -415,13 +500,15 @@ export class Geniffy {
 
   /** The same search, with everything else the memory learned that bears on `q`: the memories, then the lessons
    *  (rules and how-tos), episodes (what happened) and intentions (open promises) that match it, by meaning and by
-   *  the words themselves, each naming its source. With labels, or a kind other than all, only memories come back. */
+   *  the words themselves, each naming its source. `saved` holds saved text whose own words match, so what was added a
+   *  moment ago is found before its memories are learned. With labels, or a kind other than all, only memories come
+   *  back. */
   async searchFull(q: string, opts: { limit?: number; kind?: Kind; labels?: LabelFilter } = {}): Promise<SearchFull> {
     const out = await this.request<Partial<SearchFull>>("POST", "/v1/search", {
       json: { q, limit: opts.limit ?? 10, kind: opts.kind, labels: opts.labels },
     });
-    return { memories: out.memories ?? [], lessons: out.lessons ?? [], episodes: out.episodes ?? [],
-             intentions: out.intentions ?? [] };
+    return { memories: out.memories ?? [], saved: out.saved ?? [], lessons: out.lessons ?? [],
+             episodes: out.episodes ?? [], intentions: out.intentions ?? [] };
   }
 
   /**
@@ -609,6 +696,32 @@ User: ${question}`;
     return wrapClient(this, client, options);
   }
 
+  /** Who this user is, as setPerson() left it. */
+  person(): Promise<Person> {
+    return this.request<Person>("GET", this.personPath("person()"));
+  }
+
+  /**
+   * Say who this user is. Named, what is said about them by name (a doctor's note, a support chat, an email about
+   * them) is theirs and kept; unnamed, it reads like someone else's health, faith or record and is held back. Naming
+   * them later keeps what was held back about them (`released` counts it). `about`: a few lines that help read what
+   * they say. "" clears either; only what you pass changes.
+   */
+  setPerson(name?: string, opts: { about?: string } = {}): Promise<Person> {
+    const json: Record<string, string> = {};
+    if (name !== undefined) json.name = String(name);
+    if (opts.about !== undefined) json.about = String(opts.about);
+    if (!Object.keys(json).length) throw new TypeError("Pass name, about, or both: only what you pass changes.");
+    return this.request<Person>("PATCH", this.personPath("setPerson()"), { json });
+  }
+
+  private personPath(call: string): string {
+    if (!this.boundSpace) {
+      throw new TypeError(`${call} is for one of your users: client.space("customer_1042").${call.replace("()", "")}(...)`);
+    }
+    return `/v1/spaces/${encodeURIComponent(this.boundSpace)}`;
+  }
+
   /** Which of your users have memory, busiest first. */
   async spaces(): Promise<SpaceRow[]> {
     const out = await this.request<{ spaces: SpaceRow[] }>("GET", "/v1/spaces");
@@ -757,9 +870,21 @@ export interface Intention {
 /** What searchFull() found: the memories, then the lessons, episodes and open promises that bear on the query. */
 export interface SearchFull {
   memories: Memory[];
+  /** saved text whose own words match, up to three (empty from an API before 0.8.0) */
+  saved: Saved[];
   lessons: Lesson[];
   episodes: Episode[];
   intentions: Intention[];
+}
+
+/** Saved text found by its own words: a save from a moment ago before its memories are learned, or a prompt or
+ *  document that teaches none. */
+export interface Saved {
+  /** the passage that matched, as it was sent, up to 600 characters */
+  text: string;
+  /** "saved": found by its own words, with no memory learned from it yet */
+  status: string;
+  source: { id: string | null; kind: string; title: string };
 }
 
 /** How well the memory answers about its own work, from the questions it asks itself each night. */
@@ -824,6 +949,18 @@ export interface Changes {
   /** pass this as `since` next time */
   cursor: number;
   more: boolean;
+}
+
+/** Who one of your users is: what is said about them by name is theirs. */
+export interface Person {
+  space: string;
+  /** Who they are; null: not named yet. */
+  name: string | null;
+  about: string | null;
+  timezone: string | null;
+  date_order: string | null;
+  /** After a change that names them: how many memories held back before were about them, and are kept from now on. */
+  released?: number | null;
 }
 
 /** Where a user is, so their dates read right. */
