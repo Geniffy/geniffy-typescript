@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.0
+
+- `webhooks`: told the moment learning ends, instead of waiting on it. `client.webhooks.create(url, { events,
+  description })` makes one, an https address on a public host, for `"source.learned"`, `"source.failed"` or both (the
+  default), with its `secret` shown this once; `list()`, `test(id)` (a ping, sent now), `deliveries(id, { limit })` and
+  `delete(id)` too.
+- `await verifyWebhook(body, signature, secret)`, where a delivery lands: checks its `Geniffy-Signature` header and
+  returns the event (`event.type`, `event.data.source`, `event.data.space`), or rejects with `WebhookSignatureError`
+  for a signature that doesn't match or is more than 5 minutes old. Web Crypto, so it runs on Node, Deno, Bun and
+  edge runtimes alike.
+- `profile()` is typed: each item of `lasting` and `current` is a `Trait` (`statement`, `topic`, `bucket`, `since`,
+  `clash` and the rest), and `grouped` lists memory ids, so `trait.statement` compiles as the docs show it.
+
 ## 0.8.0
 
 - `client.space("customer_1042").setPerson("Rina Das", { about: "..." })` says who one of your users is, and

@@ -209,6 +209,33 @@ await mem.sources.deleteLabelled({ channel: "email" }, { keep: seen });   // the
 To keep a whole data source in step, such as a user's Gmail, Drive or Notion, see
 [Sync a data source](https://docs.geniffy.com/add-memories/sync-a-data-source).
 
+## Told when learning ends
+
+`sources.wait(id)` waits for one source. To hear about every one without waiting, give Geniffy an address of yours:
+
+```ts
+const hook = await client.webhooks.create("https://example.com/geniffy");   // source.learned and source.failed
+hook.secret;                                                                // shown this once: keep it like a key
+```
+
+Each delivery is a POST of JSON, signed with that secret. Check it first, with the body exactly as it arrived:
+
+```ts
+import { verifyWebhook } from "geniffy";
+
+app.post("/geniffy", express.raw({ type: "application/json" }), async (req, res) => {
+  const event = await verifyWebhook(req.body, req.get("Geniffy-Signature"), process.env.GENIFFY_WEBHOOK_SECRET!);
+  if (event.type === "source.learned") refresh(event.data.space, event.data.source);
+  res.sendStatus(204);
+});
+```
+
+In a Next.js route handler or on another runtime, pass `await request.text()`. A signature that doesn't match, or one
+more than 5 minutes old, rejects with `WebhookSignatureError`: answer 400. An address that doesn't answer 2xx is tried
+5 more times, over about 9 hours. `webhooks.deliveries(hook.id)` says how each went, and `webhooks.test(hook.id)` sends
+a ping.
+Webhooks are your account's, so a key limited to one user can't make them.
+
 ## Read and correct
 
 ```ts

@@ -15,7 +15,7 @@ import { wrapClient, type WrapOptions } from "./wrap.js";
 
 export type { WrapOptions };
 
-export const VERSION = "0.8.0";
+export const VERSION = "0.9.0";
 export const DEFAULT_BASE_URL = "https://api.geniffy.com";
 /** Each region's address, by name. An account's memory is stored in the region it was made in, and its key works only
  *  there, so a client calls that region; "in" is the default. */
@@ -300,6 +300,9 @@ export class RateLimitError extends GeniffyError {}
  */
 export class UsageLimitError extends GeniffyError {}
 export class InternalServerError extends GeniffyError {}
+/** A delivery verifyWebhook could not prove Geniffy sent, signed with your webhook's secret, in the last few minutes:
+ *  answer it 400 and do nothing with it. */
+export class WebhookSignatureError extends GeniffyError {}
 
 function errorFrom(status: number, body: Record<string, unknown>, requestId?: string): GeniffyError {
   const err = (typeof body.error === "object" && body.error !== null ? body.error : {}) as { code?: string; message?: string };
@@ -383,6 +386,8 @@ export class Geniffy {
   /** Skills: how-tos a run proved, with their steps, how to check them and their proof; matched to an error the
    *  moment a tool fails */
   readonly skills: Skills;
+  /** Addresses of yours told the moment a source is learned or fails: webhooks.create(url). */
+  readonly webhooks: Webhooks;
   readonly maxRetries: number;
   readonly timeout: number;
   /** The one of your users this client is bound to, or "" for your own memory. */
@@ -410,6 +415,7 @@ export class Geniffy {
     this.keys = new Keys(this);
     this.sections = new Sections(this);
     this.skills = new Skills(this);
+    this.webhooks = new Webhooks(this);
   }
 
   /**
@@ -753,11 +759,36 @@ export interface ContextResult {
   empty: boolean;
 }
 
+/** One thing a profile holds about someone. */
+export interface Trait {
+  /** the memory it rests on */
+  fact_id: number;
+  /** what it is about, such as employer or job_title */
+  topic: string | null;
+  /** the section it falls in, such as work or preferences */
+  bucket: string;
+  value: string | null;
+  /** the sentence it rests on */
+  statement: string;
+  /** since when it has held, and until when, as ISO 8601 */
+  since: string | null;
+  until: string | null;
+  /** true when two memories disagree about it */
+  clash: boolean;
+  /** worked out from what was said, rather than said */
+  inference: boolean;
+  /** how many times it was told */
+  corroborations: number | null;
+}
+
 export interface Profile {
   subject: string | null;
-  lasting: unknown[];
-  current: unknown[];
-  grouped: Record<string, unknown>;
+  /** what stays true about them */
+  lasting: Trait[];
+  /** what is going on just now */
+  current: Trait[];
+  /** the memory ids under each section */
+  grouped: Record<string, number[]>;
   memories: number;
 }
 
@@ -1171,6 +1202,209 @@ export class Keys {
   async revoke(id: number): Promise<void> {
     await this.client.request("DELETE", `/v1/keys/${Math.trunc(id)}`);
   }
+}
+
+// ── webhooks ──────────────────────────────────────────────────────────────────
+export type WebhookEventType = "source.learned" | "source.failed";
+
+/** An address of yours that Geniffy tells the moment a source is learned or fails. */
+export interface Webhook {
+  id: number;
+  url: string;
+  events: WebhookEventType[];
+  description: string;
+  /** what each delivery is signed with: only when it is made, never again */
+  secret?: string;
+  created_at: string | null;
+  /** when a delivery last arrived */
+  delivered_at: string | null;
+  /** when deliveries began failing; null while they arrive */
+  failing_since: string | null;
+  /** what went wrong last, while they fail */
+  last_error: string | null;
+  /** when Geniffy stopped calling it, after failing for 3 days: make a new one */
+  disabled_at: string | null;
+}
+
+/** One event sent to a webhook, and how it went. */
+export interface WebhookDelivery {
+  /** the event's id: the same on every try (its Geniffy-Delivery header) */
+  id: string;
+  event: WebhookEventType | "ping";
+  source_id: string | null;
+  space: string | null;
+  created_at: string | null;
+  attempts: number;
+  /** what the address answered last */
+  status: number | null;
+  error: string | null;
+  ms: number | null;
+  delivered_at: string | null;
+  /** after 6 tries over about 9 hours */
+  gave_up_at: string | null;
+  /** when it is tried next, while it still is */
+  next_at: string | null;
+}
+
+/** What a ping got back from the address. */
+export interface WebhookTest {
+  /** the ping's event id */
+  id: string;
+  /** whether it answered 2xx within 10 seconds */
+  delivered: boolean;
+  status: number | null;
+  error: string | null;
+  ms: number;
+}
+
+/** What a delivery carries, once verifyWebhook has checked Geniffy sent it. */
+export interface WebhookEvent {
+  /** the same on every try: drop one you already had */
+  id: string;
+  type: WebhookEventType | "ping";
+  created_at: string;
+  data: {
+    /** which of your users it is about; null for your own memory */
+    space?: string | null;
+    /** the source as sources.get() would have returned it when learning ended; absent for a ping */
+    source?: Source;
+    /** for a ping: the webhook it tested */
+    webhook_id?: number;
+  };
+}
+
+/**
+ * Addresses of yours that Geniffy tells the moment a source is learned or fails, so nothing has to wait on
+ * sources.wait(). They are your account's and tell about every space in it, so a key limited to one user can't make
+ * or see them, and in a team only an Admin can.
+ *
+ *     const hook = await client.webhooks.create("https://example.com/geniffy");
+ *     keep(hook.secret);                     // shown this once: every delivery is signed with it
+ *
+ * and where it arrives, before anything else: `const event = await verifyWebhook(body, signatureHeader, secret)`.
+ */
+export class Webhooks {
+  constructor(private readonly client: Geniffy) {}
+
+  /** A new webhook: an https address on a public host. events: "source.learned", "source.failed", or both, the
+   *  default. `secret` is shown this once. An account has at most 5. */
+  create(url: string, opts: { events?: WebhookEventType | WebhookEventType[]; description?: string } = {}): Promise<Webhook> {
+    const json: Record<string, unknown> = { url };
+    if (opts.events !== undefined) json.events = Array.isArray(opts.events) ? opts.events : [opts.events];
+    if (opts.description) json.description = opts.description;
+    return this.client.request<Webhook>("POST", "/v1/webhooks", { json });
+  }
+
+  /** Your webhooks, with how their deliveries go: delivered_at, failing_since, last_error, disabled_at. */
+  async list(): Promise<Webhook[]> {
+    return (await this.client.request<{ webhooks: Webhook[] }>("GET", "/v1/webhooks")).webhooks;
+  }
+
+  /** Nothing more is sent to it, what was still waiting included. */
+  async delete(id: number): Promise<void> {
+    await this.client.request("DELETE", `/v1/webhooks/${Math.trunc(id)}`);
+  }
+
+  /** A ping, signed like every delivery and sent now: what the address answered. */
+  test(id: number): Promise<WebhookTest> {
+    return this.client.request<WebhookTest>("POST", `/v1/webhooks/${Math.trunc(id)}/test`);
+  }
+
+  /** Its latest deliveries, newest first, kept 30 days: each try, what the address answered, and when. */
+  async deliveries(id: number, opts: { limit?: number } = {}): Promise<WebhookDelivery[]> {
+    return (await this.client.request<{ deliveries: WebhookDelivery[] }>(
+      "GET", `/v1/webhooks/${Math.trunc(id)}/deliveries`, { query: { limit: opts.limit } })).deliveries;
+  }
+}
+
+const WEBHOOK_TOLERANCE = 300;     // seconds a delivery's signature stays good: an old one sent again is refused
+const utf8 = new TextEncoder();
+
+async function subtleCrypto(): Promise<SubtleCrypto> {
+  const web = (globalThis as { crypto?: Crypto }).crypto;
+  if (web?.subtle) return web.subtle;
+  // Node 18 keeps Web Crypto in its own module; named at run time, so a bundler for another runtime leaves it be
+  const name = "node:crypto";
+  const mod = (await import(/* webpackIgnore: true */ /* @vite-ignore */ name)) as { webcrypto: Crypto };
+  return mod.webcrypto.subtle;
+}
+
+function payloadBytes(payload: string | Uint8Array | ArrayBuffer): Uint8Array {
+  if (typeof payload === "string") return utf8.encode(payload);
+  if (payload instanceof Uint8Array) return payload;          // a Node Buffer is one
+  if (payload instanceof ArrayBuffer) return new Uint8Array(payload);
+  throw new WebhookSignatureError("Pass the body as it arrived: a string, a Buffer, a Uint8Array or an ArrayBuffer.");
+}
+
+function hexBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+/**
+ * The event a delivery carries, once its Geniffy-Signature header proves Geniffy sent it, signed with this webhook's
+ * secret, at most `tolerance` seconds ago (300; 0 skips that check). Pass the body exactly as it arrived, before any
+ * JSON parsing (express.raw(), or await request.text()): a body parsed and written out again no longer matches.
+ * Anything else throws WebhookSignatureError: answer it 400 and do nothing with it.
+ *
+ *     app.post("/geniffy", express.raw({ type: "application/json" }), async (req, res) => {
+ *       const event = await verifyWebhook(req.body, req.get("Geniffy-Signature"), process.env.GENIFFY_WEBHOOK_SECRET!);
+ *       if (event.type === "source.learned") {
+ *         // event.data.source, event.data.space
+ *       }
+ *       res.sendStatus(204);
+ *     });
+ */
+export async function verifyWebhook(payload: string | Uint8Array | ArrayBuffer, signature: string | null | undefined,
+  secret: string, opts: { tolerance?: number; now?: number } = {}): Promise<WebhookEvent> {
+  const key = String(secret ?? "").trim();
+  if (!key) throw new WebhookSignatureError("No secret given: pass the whsec_ secret shown when the webhook was made.");
+  const raw = payloadBytes(payload);
+  let stamp = "";
+  const signed: string[] = [];
+  for (const part of String(signature ?? "").split(",")) {
+    const at = part.indexOf("=");
+    const name = (at < 0 ? part : part.slice(0, at)).trim();
+    const value = at < 0 ? "" : part.slice(at + 1).trim();
+    if (name === "t" && !stamp) stamp = value;
+    else if (name === "v1" && /^[0-9a-fA-F]{64}$/.test(value)) signed.push(value);
+  }
+  if (!/^[0-9]{1,12}$/.test(stamp) || signed.length === 0) {
+    throw new WebhookSignatureError("No Geniffy-Signature header, or not one Geniffy wrote (t=...,v1=...).");
+  }
+  const subtle = await subtleCrypto();
+  const hmac = await subtle.importKey("raw", utf8.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const head = utf8.encode(`${stamp}.`);
+  const message = new Uint8Array(head.length + raw.length);
+  message.set(head);
+  message.set(raw, head.length);
+  let matched = false;
+  for (const one of signed) {           // Web Crypto compares in constant time
+    if (await subtle.verify("HMAC", hmac, hexBytes(one), message)) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) {
+    throw new WebhookSignatureError("The signature doesn't match. Check the secret is this webhook's, and pass the body " +
+      "exactly as it arrived, before parsing it.");
+  }
+  const tolerance = opts.tolerance ?? WEBHOOK_TOLERANCE;
+  if (tolerance && Math.abs((opts.now ?? Date.now() / 1000) - Number(stamp)) > tolerance) {
+    throw new WebhookSignatureError(`Signed more than ${Math.trunc(tolerance)} seconds ago: an old delivery sent ` +
+      "again, or a clock that is off.");
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(new TextDecoder().decode(raw));
+  } catch {
+    throw new WebhookSignatureError("The body isn't JSON.");
+  }
+  if (typeof data !== "object" || data === null || Array.isArray(data) || typeof (data as { type?: unknown }).type !== "string") {
+    throw new WebhookSignatureError("The body isn't a Geniffy event.");
+  }
+  return data as WebhookEvent;
 }
 
 /** The files, commands, names and errors a skill uses, exactly as the run wrote them. */
